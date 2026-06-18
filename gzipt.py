@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import heapq
 import math
 import random
 import sys
@@ -14,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 # window gives gzip more corpus to draw from and visibly less degenerate looping.
 GZIP_WINDOW = 32768
 DEFAULT_WINDOW = 30000
+MAX_WINDOW_MATCH = 256
+MIN_WINDOW_MATCH = 4
 
 
 def corpus_alphabet(data: bytes) -> tuple[int, ...]:
@@ -24,6 +27,77 @@ def corpus_alphabet(data: bytes) -> tuple[int, ...]:
     back to all 256 bytes for empty input.
     """
     return tuple(sorted(set(data))) or tuple(range(256))
+
+
+def select_corpus_window(
+    corpus: bytes,
+    recent: bytes,
+    window: int,
+    *,
+    lookahead: int = 64,
+) -> bytes:
+    """Return the corpus bytes that should be visible to gzip.
+
+    DEFLATE can only match against its recent 32 KiB history. For large corpora,
+    using the first ``window`` bytes leaves most examples invisible. Instead,
+    find the longest suffix of the current context that appears in the corpus and
+    expose that occurrence plus some following bytes, so candidate continuations
+    can match what came next in the corpus.
+    """
+    if not corpus or window <= 0:
+        return b""
+
+    budget = min(window, max(0, GZIP_WINDOW - len(recent)))
+    if budget <= 0:
+        return b""
+
+    max_match = min(len(recent), MAX_WINDOW_MATCH)
+    for suffix_len in range(max_match, MIN_WINDOW_MATCH - 1, -1):
+        needle = recent[-suffix_len:]
+        hit = corpus.rfind(needle)
+        if hit < 0:
+            continue
+
+        follow = min(max(lookahead, 64), max(0, budget // 2))
+        end = min(len(corpus), hit + suffix_len + follow)
+        start = max(0, end - budget)
+        return corpus[start:end]
+
+    return corpus[:budget]
+
+
+def build_successors(window: bytes, k: int) -> dict[bytes, tuple[int, ...]]:
+    """Map every k-byte gram in ``window`` to the sorted bytes that follow it."""
+    succ: dict[bytes, set[int]] = {}
+    for i in range(len(window) - k):
+        succ.setdefault(window[i:i + k], set()).add(window[i + k])
+    return {gram: tuple(sorted(s)) for gram, s in succ.items()}
+
+
+def step_alphabet(
+    context_tail: bytes,
+    successors: dict[bytes, tuple[int, ...]] | None,
+    k: int,
+    full: tuple[int, ...],
+    full_set: frozenset[int],
+    min_size: int,
+) -> tuple[int, ...]:
+    """Candidate bytes after ``context_tail``, optionally pruned by successors."""
+    if successors is None or len(context_tail) < k:
+        return full
+
+    pruned = successors.get(context_tail[-k:])
+    if pruned is None:
+        return full
+
+    if pruned != full:
+        pruned = tuple(b for b in pruned if b in full_set)
+        if not pruned:
+            return full
+
+    if len(pruned) < min_size:
+        return full
+    return pruned
 
 
 def candidate_lengths(
@@ -66,6 +140,8 @@ def generate(
     workers: int = 1,
     alphabet: tuple[int, ...] | None = None,
     seed: int | None = None,
+    prune_k: int = 4,
+    prune_min: int = 0,
 ) -> bytes:
     """Generate ``length`` bytes continuing ``prompt``, primed by ``corpus``.
 
@@ -78,22 +154,49 @@ def generate(
     rng = random.Random(seed)
     if alphabet is None:
         alphabet = corpus_alphabet(corpus + prompt)
-    corpus_window = corpus[:window]
+    alphabet_set = frozenset(alphabet)
     pool = ThreadPoolExecutor(workers) if workers > 1 else None
+
+    # The selected window changes as the context moves. Consecutive spans often
+    # reuse it, but older windows are unlikely to recur, so keep only one index.
+    cached_window: bytes | None = None
+    cached_successors: dict[bytes, tuple[int, ...]] | None = None
 
     out = bytearray()
     try:
         while len(out) < length:
             # gzip sees the corpus window plus only the recent tail of output.
             recent = (bytes(prompt) + bytes(out))[-tail:]
+            corpus_window = select_corpus_window(
+                corpus, recent, window, lookahead=horizon
+            )
             ctx = corpus_window + recent
+            successors = None
+            if prune_k > 0:
+                if corpus_window != cached_window:
+                    cached_window = corpus_window
+                    cached_successors = build_successors(corpus_window, prune_k)
+                successors = cached_successors
 
             beams: list[bytes] = [b""]
             beam_lens: list[int] = [0]
             for _ in range(horizon):
-                cand = [h + bytes([b]) for h in beams for b in alphabet]
+                cand = [
+                    h + bytes([b])
+                    for h in beams
+                    for b in step_alphabet(
+                        recent + h,
+                        successors,
+                        prune_k,
+                        alphabet,
+                        alphabet_set,
+                        prune_min,
+                    )
+                ]
                 lens = candidate_lengths(ctx, cand, level=level, pool=pool)
-                order = sorted(range(len(cand)), key=lens.__getitem__)[:beam_width]
+                order = heapq.nsmallest(
+                    beam_width, range(len(cand)), key=lens.__getitem__
+                )
                 beams = [cand[i] for i in order]
                 beam_lens = [lens[i] for i in order]
 
@@ -143,6 +246,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workers", type=int, default=8,
                    help="threads for candidate scoring; zlib releases the GIL (default 8)")
     p.add_argument("--seed", type=int, default=3, help="RNG seed (for --temperature > 0)")
+    p.add_argument("--prune-k", type=int, default=4,
+                   help="restrict each step's candidate bytes to successors of "
+                        "the trailing k-gram in the selected corpus window; 0 "
+                        "disables pruning (default 4)")
+    p.add_argument("--prune-min", type=int, default=0,
+                   help="fall back to the full alphabet when a pruned set is "
+                        "smaller than this; 0 always trusts non-empty successor "
+                        "sets (default 0)")
 
     args = p.parse_args(argv)
 
@@ -157,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         window=args.window, horizon=args.horizon, beam_width=args.beam_width,
         temperature=args.temperature, tail=args.tail, level=args.level,
         workers=args.workers, seed=args.seed,
+        prune_k=args.prune_k, prune_min=args.prune_min,
     )
 
     text = (prompt + out).decode("utf-8", errors="replace")
